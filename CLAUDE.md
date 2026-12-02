@@ -1,10 +1,14 @@
 # chatty-chat
 
-FastAPI service for Chatty: messages, sync, reactions, pins, read state, attachments and the WebSocket gateway.
-Public API at `/api/chat/v1`, health at `/health`.
+FastAPI service for Chatty: messages (replies, forwards, attachments), sync, reactions, pins, read state and
+read receipts, message and file search, presence, push notifications and the WebSocket gateway.
+Public API at `/api/chat/v1`, health at `/health`. Background jobs: the outbox relay, the push worker, the
+event cleanup and the attachment labeler.
 
 Stack: Python 3.14, FastAPI, SQLAlchemy 2.1 (async, asyncpg), Alembic, Redis (`redis.asyncio`), pydantic-settings,
-Postgres 17, uvicorn. Later: Kafka (`aiokafka`), MinIO (read-only, attachment downloads).
+Postgres 17, uvicorn, Kafka (`aiokafka`), MinIO (`boto3`, read-only: signs download links, the labeler reads
+attachments), Web Push (`pywebpush`). The labeler adds RapidOCR, OpenCLIP and document readers
+(`requirements-labeler.txt`).
 
 ## Sources of truth
 
@@ -13,7 +17,7 @@ Contracts live in `../chatty-infra/docs`, not in this repo:
 - `events.md`: channel events we produce (WebSocket, `POST /sync`, Kafka) and the client rules for `seq`
 - `api-internal.md`: chatty-core's `/internal` endpoints we call, with `X-Service-Token`
 - `core-events.md`: chatty-core's Redis events we consume
-- `decisions.md`: agreements with chatty-core (D-01 ... D-08)
+- `decisions.md`: agreements with chatty-core (D-01 ... D-20)
 
 Implement exactly what the contract says. If an API, event or decision has to change, update the doc in a
 chatty-infra PR first and link it from the chatty-chat PR.
@@ -51,8 +55,11 @@ app/
   schemas/            Pydantic request and response models (the contract shapes)
   repositories/       database queries only
   services/           business rules, transactions, events
-  clients/            chatty-core internal API (httpx), Redis, later Kafka and MinIO
-  jobs/               scripts run outside the web server (`python -m app.jobs.clean_up_events`)
+  clients/            chatty-core internal API (httpx), Redis (presence, rate limits, core.events), Kafka,
+                      MinIO (storage.py), Web Push
+  jobs/               processes run outside the web server, `python -m app.jobs.<name>`: relay (outbox to
+                      Kafka), push_worker, clean_up_events, label_attachments
+  labeling/           the labeler's readers: colors, CLIP labels, OCR, document text
   api/
     deps.py           dependency wiring: session, Redis, services, current user
     error_handlers.py app exceptions -> HTTP status + contract error body
@@ -62,7 +69,7 @@ alembic/              env.py reads DATABASE_URL from the settings; versions/
 tests/
   api/                endpoints, services replaced with app.dependency_overrides
   unit/               services with fake repositories and clients
-  integration/        against the real Postgres and Redis (@pytest.mark.integration)
+  integration/        against the real Postgres, Redis, Kafka and MinIO (@pytest.mark.integration)
 ```
 
 Start each layer as one module per feature. Turn it into a package when it grows past roughly 300 lines.
@@ -98,7 +105,8 @@ Calls go one way only: `api/routers -> services -> repositories / clients -> mod
   exception. Read-only work doesn't need `begin()`.
 - Sending a message follows D-03: call chatty-core's `attach` before the transaction, take the next `seq` from
   `channel_counters` inside it (the row lock keeps the order), publish only after the commit, and call `detach`
-  if the transaction fails.
+  if the transaction fails. A forward calls `copy` instead of `attach`, at the same point (D-20). Every write
+  in a channel (send, edit, delete, reactions, pins) takes the counter lock first, then the message row.
 - Every external call has a timeout (`httpx` timeout, `asyncio.wait_for`).
 - chatty-core's events arrive on the Redis channel `core.events` (D-08). On every (re)subscribe, delete all
   `members:*` and `channel:*` cache keys.
@@ -126,13 +134,14 @@ Calls go one way only: `api/routers -> services -> repositories / clients -> mod
   from `tests/conftest.py`.
 - API tests check status codes and response shapes from the contract, with services faked through
   `app.dependency_overrides`. Unit tests check business rules with fake repositories and clients.
-- Tests that need the real database or Redis are marked `@pytest.mark.integration`. Skip them with
+- Tests that need the real database, Redis, Kafka or MinIO are marked `@pytest.mark.integration`. Skip them with
   `pytest -m "not integration"`.
 - Every bug fix comes with a test that fails without the fix.
 
 ## Workflow
 
 - One Jira ticket per branch and PR. Branch: `CHAT-<n>/<short-name>`. Commit messages start with `CHAT-<n>`.
+  Work without a ticket (docs, cleanups) uses `chore/<short-name>` and `chore:` commit messages.
 - Use the PR template from the `.github` repo. Before pushing: `ruff check .`, `ruff format --check .`, `pytest`.
 - `requirements.txt` with every package pinned (`pip freeze`), dev tools included. The labeler's heavy
   packages (OCR, image models) go in `requirements-labeler.txt`, installed only in the `labeler` image.
