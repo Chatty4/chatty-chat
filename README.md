@@ -1,11 +1,13 @@
 # chatty-chat
 
-FastAPI service for Chatty: messages with attachments, history and sync, reactions, pins, read state, search,
-presence, push notifications and the WebSocket gateway.
-Python 3.14 · FastAPI · SQLAlchemy 2.1 (async) · Postgres 17 · Redis · Kafka · MinIO (signing only) · uvicorn.
+FastAPI service for Chatty: messages with attachments, replies and forwards, history and sync, reactions, pins,
+read state and read receipts, message and file search, presence, push notifications, the WebSocket gateway and
+the attachment labeler.
+Python 3.14 · FastAPI · SQLAlchemy 2.1 (async) · Postgres 17 · Redis · Kafka · MinIO · uvicorn.
 
 Contracts live in `chatty-infra/docs`: `api-chat.md` (public API and WebSocket), `events.md` (channel events),
-`api-internal.md` (the chatty-core calls), `core-events.md` (chatty-core's Redis events).
+`api-internal.md` (the chatty-core calls), `core-events.md` (chatty-core's Redis events), `decisions.md`
+(D-01 to D-20).
 
 ## Quick start (about 10 min)
 
@@ -51,7 +53,7 @@ Exact requests, responses, events and errors: `chatty-infra/docs/api-chat.md` an
 
 | Endpoint | What it does |
 |---|---|
-| `POST channels/{channel_id}/messages` | Send a message, with up to 10 files from chatty-core's `POST /files`; a retry with the same `client_msg_id` returns the original (200) |
+| `POST channels/{channel_id}/messages` | Send a message, with up to 10 files from chatty-core's `POST /files`, optionally replying to a message of the channel (`reply_to_id`); or forward a message I can read in the same team (`forward_of`, D-20). A retry with the same `client_msg_id` returns the original (200) |
 | `GET channels/{channel_id}/messages` | History, newest first, paged with `before_seq`, `around_seq` or `after_seq`; deleted messages keep their place |
 | `PUT messages/{message_id}` | Edit my message; the text may be empty when it has files |
 | `DELETE messages/{message_id}` | Delete a message: the author, the channel owner or a team owner/admin; only the author in DMs. Its files are deleted too |
@@ -59,8 +61,9 @@ Exact requests, responses, events and errors: `chatty-infra/docs/api-chat.md` an
 
 **How files work:** the web app uploads to chatty-core (`POST /files`, the PUT to MinIO, confirm), then sends the
 `file_ids`. chatty-chat asks chatty-core to attach them all, or none, before saving the message, and to detach them
-if the save fails or the message is deleted (D-03). Downloads are signed by chatty-chat itself with its read-only
-MinIO key (D-02): it never calls MinIO, it only signs.
+if the save fails or the message is deleted (D-03). A forward asks chatty-core to copy the source's files into new
+attached files instead (D-20). Downloads are signed by chatty-chat itself with its read-only MinIO key (D-02),
+without a call to MinIO; only the labeler reads files from MinIO, with the same key.
 
 **Reactions and pins** (all 🔒)
 
@@ -75,11 +78,13 @@ MinIO key (D-02): it never calls MinIO, it only signs.
 | Endpoint | What it does |
 |---|---|
 | `POST channels/{channel_id}/read` | Move my read position forward; my other tabs get the new counts |
-| `GET unread?team_id=` | Unread messages and mentions in each of my channels of a team, each counted up to 100 |
+| `GET unread?team_id=` | Unread messages and mentions (mentions and replies to my messages) in each of my channels of a team, each counted up to 100 |
+| `GET channels/{channel_id}/reads` | Read receipts: every member's read position, in private channels and DMs only (D-19) |
 | `POST sync` | Missed events of up to 500 channels after a reconnect |
 | `GET channels/{channel_id}/events?after_seq=` | One channel's events after a seq; `409 gap_too_large` once they're cleaned up |
 | `GET teams/{team_id}/presence` | Who is online in a team |
 | `GET search?team_id=&q=` | Search the messages of a team I can read; `in` (channel), `from` (author) and dates narrow it |
+| `GET search/attachments?team_id=` | Search files by name, labels and text with the same filters; without `q`, the newest files |
 
 **Push** (all 🔒)
 
@@ -92,8 +97,8 @@ MinIO key (D-02): it never calls MinIO, it only signs.
 | | |
 |---|---|
 | The client sends | `heartbeat` (every 20 s), `typing`, `watch` and `unwatch` |
-| The server sends | `event`, `typing`, `presence`, `unread`, `channel.updated` and `error` |
-| Closes with | `4001` token expired · `4002` no heartbeat for 60 s · `4003` user deactivated · `1001` too slow or the gateway lost Redis · `1011` chatty-core unavailable |
+| The server sends | `event`, `typing`, `presence`, `unread`, `read`, `channel.updated` and `error` |
+| Closes with | `4001` token expired · `4002` no heartbeat for 60 s · `4003` user deactivated · `1001` too slow or the gateway lost Redis · `1009` a message over 4 KB · `1011` chatty-core unavailable · `1012` shutdown |
 
 **Background jobs** (each its own container in Docker, same image as `chat`):
 
@@ -102,6 +107,7 @@ MinIO key (D-02): it never calls MinIO, it only signs.
 | `python -m app.jobs.relay` | Sends new `channel_events` rows to Kafka (`chat.events`); one runs at a time |
 | `python -m app.jobs.push_worker` | Reads `chat.events` and sends Web Push for new messages |
 | `python -m app.jobs.clean_up_events` | Deletes events older than 30 days (see below) |
+| `python -m app.jobs.label_attachments` | The labeler: reads new attachments from MinIO and saves their colors, objects and text for file search. Its own image (the Dockerfile's `labeler` stage, `requirements-labeler.txt`, ~400 MB more); started only with `--profile labeler`, and not deployed on the server |
 
 ## Daily commands
 
@@ -114,6 +120,7 @@ MinIO key (D-02): it never calls MinIO, it only signs.
 | Lint and format | `ruff check . && ruff format .` |
 | New migration | `alembic revision --autogenerate -m "..."`, read it, then `alembic upgrade head` |
 | Delete old events | `python -m app.jobs.clean_up_events` (older than 30 days) |
+| Run the labeler | `docker compose -f ../chatty-infra/docker-compose.yml --profile labeler up -d --build labeler` |
 
 `clean_up_events` deletes each channel's events older than 30 days, so `/sync` can still tell that they're gone and
 answer `gap_too_large`. It has no flags. In Docker, the `chat` container applies pending migrations when it starts,
@@ -138,7 +145,7 @@ then runs this job once a day.
 ## Rules
 
 - Never commit `.env` or `keys/`.
-- One Jira ticket per branch: `CHAT-<n>/<short-name>`.
+- One Jira ticket per branch: `CHAT-<n>/<short-name>`. Work without a ticket: `chore/<short-name>`.
 - `ruff check`, `ruff format --check` and `pytest` pass before you push.
 - New models are imported in `app/models/__init__.py`, or Alembic won't see them. CI runs `alembic check`, so models
   and migrations must match.
